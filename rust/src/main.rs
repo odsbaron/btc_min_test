@@ -1,237 +1,247 @@
-use std::str::FromStr;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{fs::File, path::PathBuf};
-use std::fs;
 
-use base64::write;
+use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::consensus::Encodable;
 use bitcoin::hex::DisplayHex;
-use bitcoin::Target;
 use bitcoin::{
-    block::{Header, Version as HVersion}, transaction::Version, 
-    Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf,
-    Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
-    hashes::sha256d::Hash as DHash,
+    absolute,
+    block::{Header, Version as HeaderVersion},
+    transaction::Version,
+    Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Target, Transaction, TxIn,
+    TxMerkleNode, TxOut, Witness,
 };
-use sha2::{Sha256, Digest};
-use std::io::Write;
-use bitcoin_hashes::{sha256, sha256d, Hash};
-// use bitcoin::{block::Header};
-use serde::{Deserialize, Serialize};
+use bitcoin_hashes::{sha256d, Hash};
+use serde::Deserialize;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct RawInputs {
-    // Transaction ID that created the UTXO
+const MAX_BLOCK_WEIGHT: u64 = 4_000_000;
+const COINBASE_WEIGHT_RESERVE: u64 = 1_000;
+const WITNESS_RESERVED_VALUE: [u8; 32] = [0; 32];
+const DIFFICULTY_TARGET_HEX: &str =
+    "0x0000ffff00000000000000000000000000000000000000000000000000000000";
+
+#[derive(Debug, Deserialize)]
+struct MempoolTransaction {
     txid: String,
-    // Index of the UTXO
-    vout: u32,
-    // A script to decide the unlick condition of the UTXO
-    scriptsig: String,
-    sequence: u32,
+    hex: String,
+    weight: u64,
+    fee: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct RawOutputs {
-    value: u32,
-    scriptpubkey: String,
+#[derive(Debug)]
+struct SelectedTransaction {
+    txid: String,
+    transaction: Transaction,
+    weight: u64,
+    fee: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct RawTransaction {
-    /// The protocol version, is currently expected to be 1 or 2 (BIP 68).
-    pub version: Version,
-    /// List of transaction inputs
-    pub vin: Vec<RawInputs>,
-    /// List of transaction outputs
-    pub vout: Vec<RawOutputs>,
-}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let selected_transactions = select_transactions(Path::new("mempool"))?;
 
-impl RawTransaction {
-    fn process_transaction(&self) -> Option<Transaction> {
-        let mut tx = Transaction {
-            version: self.version,
-            lock_time: bitcoin::absolute::LockTime::from_height(0u32).unwrap(),
-            input: Vec::new(),
-            output: Vec::new(),
-        };
-
-        for input in self.vin.iter() {
-            let txid = sha256d::Hash::from_byte_array(
-                string_to_array_size32(input.txid.as_str())
-            );
-            let script_sig = ScriptBuf::from_hex(
-                &input.scriptsig.to_owned()
-                )
-                .unwrap();
-
-            let tx_in = TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_raw_hash(txid),
-                    vout: input.vout,
-                },
-                script_sig,
-                sequence: Sequence(input.sequence),
-                witness: Witness::new()
-            };
-
-            tx.input.push(tx_in);
-        }
-
-        for output in self.vout.iter() {
-            let script_pubkey = ScriptBuf::from_hex(
-                &output.scriptpubkey.to_owned()
-                )
-                .unwrap();
-
-            let tx_out = TxOut {
-                value: Amount::from_int_btc(output.value.into()),
-                script_pubkey,
-            };
-
-            tx.output.push(tx_out);
-        }
-
-        Some(tx)
+    let mut witness_txids = Vec::with_capacity(selected_transactions.len() + 1);
+    witness_txids
+        .push("0000000000000000000000000000000000000000000000000000000000000000".to_string());
+    for selected in &selected_transactions {
+        witness_txids.push(witness_txid(&selected.transaction));
     }
-}
+    let witness_commitment = calculate_witness_commitment(&witness_txids)?;
+    let coinbase = define_coinbase_tx(&witness_commitment)?;
 
-fn define_coinbase_tx() -> Transaction {
-    let witness: Vec<[u8; 32]> = vec![[0; 32]];
-    let input: Vec<TxIn> = Vec::from([TxIn {
-        previous_output: OutPoint::default(),
-        script_sig: ScriptBuf::from_bytes("Block mined by bolajahmad".as_bytes().to_vec()),
-        sequence: Sequence::MAX,
-        witness: Witness::from_slice(&witness)
-    }]);
-
-    let output: Vec<TxOut> = Vec::from([
-        TxOut {
-            value: Amount::from_int_btc(50),
-            script_pubkey: ScriptBuf::new(),
-        },
-        TxOut {
-            value: Amount::from_int_btc(50),
-            script_pubkey: ScriptBuf::new(),
-        }
-    ]);
-
-    Transaction {
-        version: Version(1),
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input,
-        output,
-    }
-}
-
-fn main() {
-    // Need to be able to read the files from the mempool folder they're located in
-    let manifest_path = PathBuf::from("mempool");
-
-    let mut transactions: Vec<Transaction> = Vec::with_capacity(10);
-
-    // push coinbase transaction
-    let coinbase = define_coinbase_tx();
+    let mut transactions = Vec::with_capacity(selected_transactions.len() + 1);
     transactions.push(coinbase);
+    transactions.extend(
+        selected_transactions
+            .iter()
+            .map(|selected| selected.transaction.clone()),
+    );
 
-    // Pick transaction in the mempool, based on index.
-    // Delete processed transaction(s) so other transactions will be processed.
-    match fs::read_dir(manifest_path) {
-        Ok(entries) => {
-            for (index, entry) in entries.enumerate() {
-                if index >= 10 {
-                    break;
-                }
-                let entry = entry.unwrap();
-                let path = entry.path();
-
-                // read the file to process the transaction
-                let transaction_content = fs::read_to_string(path).unwrap();
-
-                // expected content is a JSON string.
-                // Parse JSON using serde crate
-                // consider serde_json::from_reader
-                let transaction: Result<RawTransaction, serde_json::Error> = serde_json::from_str(transaction_content.as_str());
-                match transaction {
-                    Ok(tx) => {
-                        let processed_tx = tx.process_transaction();
-                        match processed_tx {
-                            Some(tx) => {
-                                transactions.push(tx);
-                            }
-                            None => {
-                                println!("Error: Unable to process transaction");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        println!("Error: {}", e);
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            println!("Error: {}", e);
-        }
-    }
-    // println!("Blockhash value gotten: {:?}", string_to_array_size32());
-    // Create the block header
-    // Previous block hash
-    let prev_blockhash = BlockHash::from_raw_hash(DHash::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap());
+    let prev_blockhash = BlockHash::from_byte_array([0; 32]);
     let header = Header {
-        version: HVersion::from_consensus(5),
+        version: HeaderVersion::from_consensus(5),
         prev_blockhash,
-        merkle_root: TxMerkleNode::from_byte_array(string_to_array_size32("0000000000000000000000000000000000000000000000000000000000000000")),
-        time: SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as u32,
-        bits: Target::from_hex("0x0000ffff00000000000000000000000000000000000000000000000000000000").unwrap().to_compact_lossy(),
+        merkle_root: TxMerkleNode::from_byte_array([0; 32]),
+        time: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as u32,
+        bits: Target::from_hex(DIFFICULTY_TARGET_HEX)?.to_compact_lossy(),
         nonce: 0,
     };
+
     let mut block = Block {
         header,
-        txdata: transactions
+        txdata: transactions,
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    block.header.merkle_root = block.compute_merkle_root().expect("block is not empty");
 
-    println!("Block target: {:?}", header.target());
-
-    let hash = block.block_hash();
-    println!("Hash of the Block, {:?}", hash);
-    
+    println!(
+        "Selected {} mempool transactions",
+        selected_transactions.len()
+    );
+    println!(
+        "Total block weight: {}",
+        total_weight(&block, &selected_transactions)
+    );
+    println!(
+        "Total mempool fees: {}",
+        selected_transactions
+            .iter()
+            .map(|selected| selected.fee)
+            .sum::<u64>()
+    );
     println!("Mining the block");
-    // Increment nonce till target is met
     while !block.header.target().is_met_by(block.block_hash()) {
-        // println!("Nonce: {}", block.header.nonce);
-        block.header.nonce += 1;
+        block.header.nonce = block.header.nonce.wrapping_add(1);
     }
+    println!("Mined block hash: {}", block.block_hash());
 
-    // Create out.txt file
-    let mut file = File::create("out.txt").expect("Failed to create out.txt");
-
-    println!("Created file and writing header into");
-    // encode the block_header and write to out.txt
-    let encoded_header = &mut Vec::new();
-    block.header.consensus_encode(encoded_header).expect("Failed to encode header");
-    writeln!(file, "{}", encoded_header.as_hex()).expect("Write header to file failed");
-
-    // Write serialized coinbase transaction to out.txt
-    let coinbasetx = block.coinbase().unwrap();
-    let mut encoded_coinbase = Vec::new();
-    coinbasetx.consensus_encode(&mut encoded_coinbase).expect("Failed to encode coinbase");
-    writeln!(file, "{}", encoded_coinbase.as_hex()).expect("Write coinbase to file failed");
-
-    // Write transaction IDs
-    for tx in block.txdata.iter() {
-        println!("Transaction ID: {}", tx.compute_txid());
-        writeln!(file, "{}", tx.compute_txid()).expect("Write transaction to file failed");
-    }
+    write_output(&block, &selected_transactions)?;
+    Ok(())
 }
 
-fn string_to_array_size32(input: &str) -> [u8; 32] {
-    let bytes = input.as_bytes();
-    let mut array = [0u8; 32];
-    let len = if bytes.len() > 32 { 32 } else { bytes.len() };
-    array[..len].copy_from_slice(&bytes[..len]);
-    array
+fn select_transactions(
+    mempool_dir: &Path,
+) -> Result<Vec<SelectedTransaction>, Box<dyn std::error::Error>> {
+    let mempool_order_path = mempool_dir.join("mempool.json");
+    let txids: Vec<String> = serde_json::from_str(&fs::read_to_string(mempool_order_path)?)?;
+
+    let mut selected = Vec::new();
+    let mut total_weight = 0_u64;
+
+    for txid in txids {
+        let path = mempool_dir.join(format!("{txid}.json"));
+        let raw: MempoolTransaction = serde_json::from_str(&fs::read_to_string(path)?)?;
+        if raw.txid != txid {
+            return Err(format!("mempool txid mismatch: expected {txid}, got {}", raw.txid).into());
+        }
+
+        if total_weight + raw.weight > MAX_BLOCK_WEIGHT - COINBASE_WEIGHT_RESERVE {
+            continue;
+        }
+
+        let transaction_bytes = hex::decode(&raw.hex)?;
+        let transaction: Transaction = deserialize(&transaction_bytes)?;
+        if transaction.compute_txid().to_string() != txid {
+            return Err(format!("serialized transaction txid mismatch for {txid}").into());
+        }
+
+        total_weight += raw.weight;
+        selected.push(SelectedTransaction {
+            txid,
+            transaction,
+            weight: raw.weight,
+            fee: raw.fee,
+        });
+    }
+
+    Ok(selected)
+}
+
+fn define_coinbase_tx(
+    witness_commitment: &[u8; 32],
+) -> Result<Transaction, Box<dyn std::error::Error>> {
+    let witness_items = vec![WITNESS_RESERVED_VALUE];
+    let witness_commitment_script = witness_commitment_script(witness_commitment);
+
+    Ok(Transaction {
+        version: Version(1),
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::default(),
+            script_sig: ScriptBuf::from_bytes(vec![0x03, 0x04, 0x00, 0x00]),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&witness_items),
+        }],
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(50 * 100_000_000),
+                script_pubkey: ScriptBuf::new(),
+            },
+            TxOut {
+                value: Amount::from_sat(0),
+                script_pubkey: ScriptBuf::from_bytes(witness_commitment_script),
+            },
+        ],
+    })
+}
+
+fn witness_commitment_script(commitment: &[u8; 32]) -> Vec<u8> {
+    let mut script = Vec::with_capacity(38);
+    script.extend_from_slice(&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]);
+    script.extend_from_slice(commitment);
+    script
+}
+
+fn witness_txid(transaction: &Transaction) -> String {
+    let serialized = serialize(transaction);
+    sha256d::Hash::hash(&serialized).to_string()
+}
+
+fn calculate_witness_commitment(wtxids: &[String]) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let witness_root = merkle_root_internal_hex(wtxids)?;
+    let mut commitment_preimage = hex::decode(witness_root)?;
+    commitment_preimage.extend_from_slice(&WITNESS_RESERVED_VALUE);
+    Ok(sha256d::Hash::hash(&commitment_preimage).to_byte_array())
+}
+
+fn merkle_root_internal_hex(txids: &[String]) -> Result<String, Box<dyn std::error::Error>> {
+    if txids.is_empty() {
+        return Err("cannot compute merkle root for an empty list".into());
+    }
+
+    let mut level: Vec<Vec<u8>> = txids
+        .iter()
+        .map(|txid| -> Result<Vec<u8>, hex::FromHexError> {
+            let mut bytes = hex::decode(txid)?;
+            bytes.reverse();
+            Ok(bytes)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    while level.len() > 1 {
+        let mut next_level = Vec::with_capacity((level.len() + 1) / 2);
+        for pair in level.chunks(2) {
+            let left = &pair[0];
+            let right = if pair.len() == 2 { &pair[1] } else { &pair[0] };
+            let mut preimage = Vec::with_capacity(64);
+            preimage.extend_from_slice(left);
+            preimage.extend_from_slice(right);
+            next_level.push(sha256d::Hash::hash(&preimage).to_byte_array().to_vec());
+        }
+        level = next_level;
+    }
+
+    Ok(hex::encode(&level[0]))
+}
+
+fn total_weight(block: &Block, selected_transactions: &[SelectedTransaction]) -> u64 {
+    let coinbase_weight = serialize(block.coinbase().expect("block has coinbase")).len() as u64 * 4;
+    coinbase_weight
+        + selected_transactions
+            .iter()
+            .map(|selected| selected.weight)
+            .sum::<u64>()
+}
+
+fn write_output(
+    block: &Block,
+    selected_transactions: &[SelectedTransaction],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = File::create("out.txt")?;
+
+    let mut encoded_header = Vec::new();
+    block.header.consensus_encode(&mut encoded_header)?;
+    writeln!(file, "{}", encoded_header.as_hex())?;
+
+    let coinbase = block.coinbase().expect("block has coinbase");
+    let mut encoded_coinbase = Vec::new();
+    coinbase.consensus_encode(&mut encoded_coinbase)?;
+    writeln!(file, "{}", encoded_coinbase.as_hex())?;
+
+    writeln!(file, "{}", coinbase.compute_txid())?;
+    for selected in selected_transactions {
+        writeln!(file, "{}", selected.txid)?;
+    }
+
+    Ok(())
 }
